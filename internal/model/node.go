@@ -49,6 +49,9 @@ type Node struct {
 	Children     []*Node
 	Kind         Kind
 	Level        int
+	// LegacyAttr is set when the requirement fence info string is the
+	// retired "attr" form. The block still parses as a requirement.
+	LegacyAttr bool
 }
 
 // IsRequirement reports whether the node is a requirement (as opposed to

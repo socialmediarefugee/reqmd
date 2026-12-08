@@ -72,8 +72,10 @@ error):
 - `KindRequirement` — heading (h2+) followed by a `reqmd` block (the zero
   value), or the single h2+ heading of a file whose front matter carries
   requirement scalars and has no fence. The fence info string is `yaml reqmd`,
-  which adds YAML highlighting; the bare `reqmd` is accepted too and everything
-  else is body content. Scalar attributes (`status`, `version`, `disposition`,
+  which adds YAML highlighting; the bare `reqmd` is accepted too. The retired
+  `attr` fence still parses as a requirement. `reqmd check` reports it as a
+  warning by default (`--legacy-attr warning`); `--legacy-attr error` fails
+  the command. Everything else is body content. Scalar attributes (`status`, `version`, `disposition`,
   `disposition-reason`, `requires-trace-from`, `reqmd-suppress`, and schema
   properties) may live in flat front matter or in the fence, not both. `trace`
   stays in the fence. A key in both places, `trace` in front matter, two

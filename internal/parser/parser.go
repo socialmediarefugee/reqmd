@@ -31,18 +31,23 @@ const attrFenceInfo = "reqmd"
 // emit attrFenceInfo, so the bare fence stays the master form.
 const attrFenceInfoAlt = "yaml " + attrFenceInfo
 
+// attrFenceLegacy is the retired fence info. It still opens a requirement
+// block so existing documents keep their requirements; check reports it.
+const attrFenceLegacy = "attr"
+
 // Package-level patterns reused in the hot per-line scan helpers. Hoisted
 // so the hot paths don't allocate a []byte pattern on every call.
 var (
-	attrFenceBytes    = []byte("```" + attrFenceInfo)
-	attrFenceAltBytes = []byte("```" + attrFenceInfoAlt)
+	attrFenceBytes       = []byte("```" + attrFenceInfo)
+	attrFenceAltBytes    = []byte("```" + attrFenceInfoAlt)
+	attrFenceLegacyBytes = []byte("```" + attrFenceLegacy)
 )
 
 // IsAttrFenceInfo reports whether a code block's info string opens a reqmd
 // block. Callers that need the exact fence the writer emits compare against
-// attrFenceInfo instead.
+// attrFenceInfo instead. The legacy "attr" info is included.
 func IsAttrFenceInfo(info string) bool {
-	return info == attrFenceInfo || info == attrFenceInfoAlt
+	return info == attrFenceInfo || info == attrFenceInfoAlt || info == attrFenceLegacy
 }
 
 // mdParser is the shared goldmark parser used by parseMD. It only parses: the
@@ -442,6 +447,7 @@ func parseMDChunk(src []byte, sourcePath string, attrNames ...map[string]struct{
 					return nil, "", frontmatter, fmt.Errorf("%s: req %s: invalid attr YAML: %w", sourcePath, cur.ID, err)
 				}
 				cur.Attrs = attrs
+				cur.LegacyAttr = codeInfo(v, src) == attrFenceLegacy
 				waitingForAttr = false
 			} else {
 				ensureOpenNode()
@@ -848,9 +854,20 @@ func nextNonBlankIsAttrBytes(src []byte, pos int) bool {
 			}
 			continue
 		}
-		return bytes.HasPrefix(trimmed, attrFenceBytes) || bytes.HasPrefix(trimmed, attrFenceAltBytes)
+		return opensAttrFence(trimmed, attrFenceBytes) ||
+			opensAttrFence(trimmed, attrFenceAltBytes) ||
+			opensAttrFence(trimmed, attrFenceLegacyBytes)
 	}
 	return false
+}
+
+// opensAttrFence reports whether trimmed is a fence line whose info string
+// is exactly the marker after the backticks, with only trailing whitespace.
+func opensAttrFence(trimmed, marker []byte) bool {
+	if !bytes.HasPrefix(trimmed, marker) {
+		return false
+	}
+	return len(bytes.TrimSpace(trimmed[len(marker):])) == 0
 }
 
 // isNextAttrBlock returns true if n's next sibling opens a reqmd block.

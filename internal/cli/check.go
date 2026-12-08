@@ -30,6 +30,7 @@ func newCheckCmd() *cobra.Command {
 	var relaxedFilter bool
 	var disjointChecks []string
 	var ignoreUnboundResults bool
+	var legacyAttr string
 
 	cmd := &cobra.Command{
 		Use:     "check <dir>",
@@ -56,7 +57,7 @@ duration of this run.`,
 
 			// Single-file mode
 			if schemaPath != "" {
-				output, err := validateSingleFile(path, schemaPath, jsonOutput, relaxedVersions)
+				output, err := validateSingleFile(path, schemaPath, jsonOutput, relaxedVersions, legacyAttr)
 				if output != "" {
 					if _, werr := fmt.Fprint(cmd.OutOrStdout(), output); werr != nil {
 						return fmt.Errorf("writing output: %w", werr)
@@ -64,7 +65,7 @@ duration of this run.`,
 				}
 				return err
 			}
-			output, err := validateDir(path, jsonOutput, relaxedVersions, resultsPaths, filterExpr, relaxedFilter, disjointChecks, ignoreUnboundResults)
+			output, err := validateDir(path, jsonOutput, relaxedVersions, resultsPaths, filterExpr, relaxedFilter, disjointChecks, ignoreUnboundResults, legacyAttr)
 			if output != "" {
 				if _, werr := fmt.Fprint(cmd.OutOrStdout(), output); werr != nil {
 					return fmt.Errorf("writing output: %w", werr)
@@ -82,6 +83,7 @@ duration of this run.`,
 	addRelaxedFilterFlag(cmd, &relaxedFilter)
 	cmd.Flags().StringArrayVar(&disjointChecks, "disjoint-check", nil, "Check that trace-linked requirements have overlapping values for the named array-typed attribute (e.g. variant). Repeatable. Also settable via x-reqmd.disjoint-check in schema.yaml.")
 	cmd.Flags().BoolVar(&ignoreUnboundResults, "ignore-unbound-results", false, "Suppress unbound-result warnings for verification entries that declare x-reqmd but bind to nothing.")
+	cmd.Flags().StringVar(&legacyAttr, "legacy-attr", "warning", "How to report a ```attr fence: warning (exit unchanged) or error (exit 1). The fence still parses as a requirement.")
 	return cmd
 }
 
@@ -97,7 +99,12 @@ duration of this run.`,
 // attributes that no schema.yaml declares. Attributes actually present on a
 // requirement are always allowed; anything else outside the declared set is
 // reported as a warning instead of aborting the run.
-func runValidationPipeline(docs []model.Document, root string, jsonOutput, relaxedVersions bool, resultsPaths []string, filterExpr string, relaxedFilter bool, disjointChecks []string, ignoreUnboundResults bool) (string, error) {
+func runValidationPipeline(docs []model.Document, root string, jsonOutput, relaxedVersions bool, resultsPaths []string, filterExpr string, relaxedFilter bool, disjointChecks []string, ignoreUnboundResults bool, legacyAttr string) (string, error) {
+	legacyAttrError, err := legacyAttrIsError(legacyAttr)
+	if err != nil {
+		return "", err
+	}
+
 	report := &reporter.Report{}
 
 	// Compile the filter expression (if any) once at startup.
@@ -328,6 +335,7 @@ func runValidationPipeline(docs []model.Document, root string, jsonOutput, relax
 			}
 		}
 	}
+	report.GraphChecks = append(report.GraphChecks, legacyAttrFindings(docs, filterSet, legacyAttrError)...)
 
 	report.NewIndex()
 	if code := report.ExitCode(); code != 0 {
@@ -349,15 +357,70 @@ func demoteOutdatedVersionPins(checks []graph.CheckResult) {
 	}
 }
 
-func validateDir(root string, jsonOutput, relaxedVersions bool, resultsPaths []string, filterExpr string, relaxedFilter bool, disjointChecks []string, ignoreUnboundResults bool) (string, error) {
+func validateDir(root string, jsonOutput, relaxedVersions bool, resultsPaths []string, filterExpr string, relaxedFilter bool, disjointChecks []string, ignoreUnboundResults bool, legacyAttr string) (string, error) {
 	docs, err := parser.Discover(root)
 	if err != nil {
 		return "", fmt.Errorf("discovering documents: %w", err)
 	}
-	return runValidationPipeline(docs, root, jsonOutput, relaxedVersions, resultsPaths, filterExpr, relaxedFilter, disjointChecks, ignoreUnboundResults)
+	return runValidationPipeline(docs, root, jsonOutput, relaxedVersions, resultsPaths, filterExpr, relaxedFilter, disjointChecks, ignoreUnboundResults, legacyAttr)
 }
 
-func validateSingleFile(filePath, schemaPath string, jsonOutput, relaxedVersions bool) (string, error) {
+// legacyAttrIsError interprets --legacy-attr. warning reports the retired
+// ```attr fence without failing the command. error fails it.
+func legacyAttrIsError(value string) (bool, error) {
+	switch value {
+	case "", "warning":
+		return false, nil
+	case "error":
+		return true, nil
+	default:
+		return false, fmt.Errorf("--legacy-attr must be warning or error, got %q", value)
+	}
+}
+
+// legacyAttrFindings reports every requirement whose fence is the retired
+// ```attr form. A reqmd-suppress entry of legacy-attr silences that requirement.
+func legacyAttrFindings(docs []model.Document, filterSet map[string]struct{}, asError bool) []graph.CheckResult {
+	level := graph.LevelWarning
+	if asError {
+		level = graph.LevelError
+	}
+	var out []graph.CheckResult
+	for i := range docs {
+		for _, n := range docs[i].Requirements() {
+			if !n.LegacyAttr {
+				continue
+			}
+			if filterSet != nil {
+				if _, ok := filterSet[n.ID]; !ok {
+					continue
+				}
+			}
+			if suppressed(n, graph.CodeLegacyAttr) {
+				continue
+			}
+			out = append(out, graph.CheckResult{
+				Level:   level,
+				Code:    graph.CodeLegacyAttr,
+				ReqID:   n.ID,
+				File:    n.Source,
+				Message: "requirement uses the legacy ```attr fence; rewrite it as ```yaml reqmd",
+			})
+		}
+	}
+	return out
+}
+
+func suppressed(n *model.Node, code string) bool {
+	for _, s := range n.Suppressions {
+		if s == code {
+			return true
+		}
+	}
+	return false
+}
+
+func validateSingleFile(filePath, schemaPath string, jsonOutput, relaxedVersions bool, legacyAttr string) (string, error) {
 	schemaRaw, err := os.ReadFile(schemaPath)
 	if err != nil {
 		return "", fmt.Errorf("reading schema %s: %w", schemaPath, err)
@@ -379,7 +442,7 @@ func validateSingleFile(filePath, schemaPath string, jsonOutput, relaxedVersions
 		Nodes:  reqs,
 	}
 
-	return runValidationPipeline([]model.Document{doc}, "", jsonOutput, relaxedVersions, nil, "", false, nil, false)
+	return runValidationPipeline([]model.Document{doc}, "", jsonOutput, relaxedVersions, nil, "", false, nil, false, legacyAttr)
 }
 
 // filterID reports whether reqID passes the active filter set. A nil set

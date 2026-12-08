@@ -1301,6 +1301,20 @@ func TestParseMD_FrontmatterCustomPropertyMatchesFence(t *testing.T) {
 	}
 }
 
+func TestParseMD_LegacyAttrFenceIsRequirement(t *testing.T) {
+	legacy := "## REQ-1: Title\n\n```attr\nstatus: draft\n```\n\nThe statement.\n"
+	current := "## REQ-1: Title\n\n```yaml reqmd\nstatus: draft\n```\n\nThe statement.\n"
+	oldReq, _ := parsedReq(t, legacy, nil)
+	newReq, _ := parsedReq(t, current, nil)
+	if !oldReq.LegacyAttr {
+		t.Fatal("```attr fence was not recorded as legacy")
+	}
+	if newReq.LegacyAttr {
+		t.Fatal("```yaml reqmd fence was recorded as legacy")
+	}
+	requireSameRequirement(t, oldReq, newReq)
+}
+
 func TestParseMD_FrontmatterTraceIsError(t *testing.T) {
 	src := "---\ntrace:\n  - REQ-2\n---\n## REQ-1: Title\n\nBody.\n"
 	if _, _, _, err := parseMD([]byte(src), "req.md"); err == nil || !strings.Contains(err.Error(), "trace belongs in the reqmd fence") {

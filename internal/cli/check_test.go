@@ -299,3 +299,42 @@ type: object
 		t.Fatalf("valid = %d, want 1", rep.Summary.Valid)
 	}
 }
+
+func TestCheckCmd_LegacyAttrFence(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "req/schema.yaml", `$schema: "https://json-schema.org/draft/2020-12/schema"
+title: "Test Requirements"
+type: object
+`)
+	writeFile(t, root, "req/old.md", "# Spec\n\n## OLD-1: Retired fence\n\n```attr\nstatus: approved\n```\n\nBody.\n")
+	writeFile(t, root, "req/new.md", "# Spec\n\n## NEW-1: Current fence\n\n```yaml reqmd\nstatus: approved\n```\n\nBody.\n")
+
+	out, err := runCmd(t, newCheckCmd(), "--json", root)
+	if err != nil {
+		t.Fatalf("warning mode failed the command: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, `"code": "legacy-attr"`) || !strings.Contains(out, "OLD-1") {
+		t.Fatalf("missing legacy-attr warning:\n%s", out)
+	}
+	if strings.Contains(out, "NEW-1") && strings.Count(out, "legacy-attr") != 1 {
+		t.Fatalf("current fence was reported:\n%s", out)
+	}
+
+	out, err = runCmd(t, newCheckCmd(), "--legacy-attr", "error", "--json", root)
+	var exit *reporter.ExitCodeError
+	if !errors.As(err, &exit) || exit.Code != 1 {
+		t.Fatalf("error mode err = %v, want exit 1\n%s", err, out)
+	}
+	if !strings.Contains(out, `"code": "legacy-attr"`) {
+		t.Fatalf("error mode dropped the finding:\n%s", out)
+	}
+
+	writeFile(t, root, "req/old.md", "# Spec\n\n## OLD-1: Retired fence\n\n```attr\nstatus: approved\nreqmd-suppress: [legacy-attr]\n```\n\nBody.\n")
+	out, err = runCmd(t, newCheckCmd(), "--legacy-attr", "error", "--json", root)
+	if err != nil {
+		t.Fatalf("suppressed legacy fence still failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "legacy-attr") {
+		t.Fatalf("suppressed finding still present:\n%s", out)
+	}
+}

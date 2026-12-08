@@ -37,6 +37,7 @@ const (
 	CodeMissingVerdict = "missing-verdict"
 	CodeFailingVerdict = "failing-verdict"
 	CodeVerdict        = "verdict"
+	CodeLegacyAttr     = "legacy-attr"
 	DirOutdated        = "outdated"
 	DirPredated        = "predated"
 )
