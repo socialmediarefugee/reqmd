@@ -80,7 +80,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 
 ### Build from source
 
-Requires Go 1.27 or newer.
+Requires Go 1.27 or newer. A push to a fork runs `.github/workflows/build.yml`, which uploads linux/amd64 `reqmd`, `reqmd-code`, and `reqmd-import` as a workflow artifact kept for 30 days. The same workflow polls upstream `main` four times a day and builds that commit when it is not already the fork's `main`. A `v*` tag still publishes the cross-platform GitHub Release.
 
 ```sh
 git clone https://github.com/dVoo/reqmd

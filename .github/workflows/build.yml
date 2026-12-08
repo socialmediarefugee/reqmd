@@ -1,0 +1,99 @@
+# Build linux/amd64 reqmd, reqmd-code, and reqmd-import.
+#
+# A push to this fork builds that commit. Upstream commits do not push the
+# fork, so the schedule polls dVoo/reqmd main and builds it when that SHA is
+# not already this fork's main. A repeated poll of the same upstream SHA is
+# skipped. Tag pushes stay on release.yml, which publishes the cross-platform
+# GitHub Release.
+#
+# The schedule runs only after this file is on the default branch.
+
+name: Build binaries
+
+on:
+  push:
+  schedule:
+    - cron: '17 0,6,12,18 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: Build upstream dVoo/reqmd main instead of this ref
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Select commit
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          build=true
+          repo="${GITHUB_REPOSITORY}"
+          sha="${GITHUB_SHA}"
+          label=fork
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ inputs.upstream }}" = "true" ]; then
+            label=upstream
+            repo=dVoo/reqmd
+            sha=$(git ls-remote https://github.com/dVoo/reqmd.git refs/heads/main | awk '{print $1}')
+            fork=$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)
+            if [ "$sha" = "$fork" ]; then
+              build=false
+              echo "upstream main matches this fork ($sha); nothing to build"
+            else
+              echo "upstream main $sha differs from fork main $fork"
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+
+      - name: Skip an upstream SHA already built
+        id: already
+        if: steps.src.outputs.build == 'true' && steps.src.outputs.label == 'upstream'
+        uses: actions/cache@v4
+        with:
+          path: .upstream-built
+          key: reqmd-upstream-${{ steps.src.outputs.sha }}
+
+      - name: Checkout
+        if: steps.src.outputs.build == 'true' && steps.already.outputs.cache-hit != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.src.outputs.repo }}
+          ref: ${{ steps.src.outputs.sha }}
+
+      - name: Setup Go
+        if: steps.src.outputs.build == 'true' && steps.already.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build linux/amd64
+        if: steps.src.outputs.build == 'true' && steps.already.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist .upstream-built
+          sha='${{ steps.src.outputs.sha }}'
+          CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${sha}" -o dist/reqmd ./cmd/reqmd
+          CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${sha}" -o dist/reqmd-import ./reqmd-import/cmd/reqmd-import
+          CGO_ENABLED=1 go build -trimpath -ldflags "-X main.version=${sha}" -o dist/reqmd-code ./reqmd-code/cmd/reqmd-code
+          printf '%s\n' "$sha" > .upstream-built/sha
+
+      - name: Upload binaries
+        if: steps.src.outputs.build == 'true' && steps.already.outputs.cache-hit != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: reqmd-linux-amd64-${{ steps.src.outputs.label }}-${{ steps.src.outputs.sha }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30

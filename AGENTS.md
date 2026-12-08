@@ -28,8 +28,10 @@ Markdown files with embedded `reqmd` blocks (YAML) validated against JSON Schema
 
 - **Binary name is `reqmd`**, not `mdreq` (the repo name).
 - **No `opencode.json`, no Makefile** yet. CI lives in `.github/workflows/`:
-  `hugo.yml` (site deploy) and `release.yml` (tag-triggered cross-platform
-  binary build + GitHub Release). Adding a Makefile is greenfield.
+  `hugo.yml` (site deploy), `build.yml` (linux/amd64 `reqmd`, `reqmd-code`,
+  and `reqmd-import` on every fork push, and on a schedule when upstream
+  `main` is ahead of this fork), and `release.yml` (tag-triggered
+  cross-platform binary build + GitHub Release). Adding a Makefile is greenfield.
 - The Python `validate.py` in `spec/example/` is a **legacy prototype** — the Go CLI replaces it. Now removed.
 
 ## Build and run
