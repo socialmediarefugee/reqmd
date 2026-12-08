@@ -236,10 +236,17 @@ func applyStatusAdditions(normMap map[string]any, additions []string) {
 	if !ok {
 		return
 	}
+	// The definition map is the process-wide built-in. Copy it, and copy the
+	// enum slice, so one document's additions do not leak into the next schema
+	// compiled in this process.
+	copied := maps.Clone(statusDef)
+	next := make([]any, len(enum), len(enum)+len(additions))
+	copy(next, enum)
 	for _, v := range additions {
-		enum = append(enum, v)
+		next = append(next, v)
 	}
-	statusDef["enum"] = enum
+	copied["enum"] = next
+	props[model.AttrStatus] = copied
 }
 
 // PropertyNames returns the ordered list of property names from the schema:

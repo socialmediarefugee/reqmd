@@ -139,7 +139,7 @@ func loadDocument(dir string) (model.Document, error) {
 		}
 	}
 
-	nodes, title, frontmatter, errs := parseFiles(mdFiles)
+	nodes, title, frontmatter, errs := parseFiles(mdFiles, RequirementAttrNames(schemaData))
 	if len(errs) > 0 {
 		return model.Document{}, fmt.Errorf("parse errors: %v", errs)
 	}
@@ -163,7 +163,7 @@ func loadDocument(dir string) (model.Document, error) {
 // errors. Files are parsed in parallel;
 // results are collected by file index so the returned order never depends
 // on goroutine completion order.
-func parseFiles(files []string) ([]*model.Node, string, map[string]any, []error) {
+func parseFiles(files []string, attrNames ...map[string]struct{}) ([]*model.Node, string, map[string]any, []error) {
 	if len(files) == 0 {
 		return nil, "", nil, nil
 	}
@@ -187,7 +187,7 @@ func parseFiles(files []string) ([]*model.Node, string, map[string]any, []error)
 				results[i] = result{err: fmt.Errorf("reading %s: %w", f, err)}
 				return
 			}
-			nodes, title, fm, err := parseMD(src, f)
+			nodes, title, fm, err := parseMD(src, f, attrNames...)
 			if err != nil {
 				results[i] = result{err: fmt.Errorf("parsing %s: %w", f, err)}
 				return
@@ -247,7 +247,8 @@ const parseParallelThreshold = 256 << 10
 // requirement in chunk 1) is preserved. The pre-scan to find split
 // points is a cheap line scan that replicates the stack logic without
 // building a goldmark AST.
-func parseMD(src []byte, sourcePath string) ([]*model.Node, string, map[string]any, error) {
+func parseMD(src []byte, sourcePath string, attrNames ...map[string]struct{}) ([]*model.Node, string, map[string]any, error) {
+	names := requirementNames(attrNames)
 	// A file that opens a frontmatter block and never closes it would have the
 	// rest of its content swallowed by the metadata extension, silently and with
 	// no diagnostic. Fail instead: this is the one shape where nothing else in
@@ -256,14 +257,17 @@ func parseMD(src []byte, sourcePath string) ([]*model.Node, string, map[string]a
 		return nil, "", nil, fmt.Errorf("%s: frontmatter opened on the first line is never closed; add a closing --- line or remove the leading dashes", sourcePath)
 	}
 
+	// Requirement scalars in front matter belong to the one requirement in
+	// this file. Parse the whole file so that claim is checked against every
+	// heading, including files large enough to chunk.
+	if fm, ok := leadingFrontmatter(src); ok && frontmatterSelectsRequirement(fm, names) {
+		return parseWhole(src, sourcePath, names)
+	}
+
 	// Small files: skip the root-split pre-scan entirely. The serial path
 	// produces the same tree (assembleTree on one flat stream).
 	if len(src) < parseParallelThreshold {
-		nodes, title, fm, err := parseMDChunk(src, sourcePath)
-		if err != nil {
-			return nil, "", fm, err
-		}
-		return assembleTree(nodes), title, fm, nil
+		return parseWhole(src, sourcePath, names)
 	}
 
 	splits := findRootSplits(src)
@@ -271,11 +275,7 @@ func parseMD(src []byte, sourcePath string) ([]*model.Node, string, map[string]a
 	// No splits or a single root → parse the whole file serially.
 	nRoots := len(splits)
 	if nRoots <= 1 {
-		nodes, title, fm, err := parseMDChunk(src, sourcePath)
-		if err != nil {
-			return nil, "", fm, err
-		}
-		return assembleTree(nodes), title, fm, nil
+		return parseWhole(src, sourcePath, names)
 	}
 
 	// Batch root requirements into ~NumCPU chunks: repeated goldmark
@@ -316,7 +316,7 @@ func parseMD(src []byte, sourcePath string) ([]*model.Node, string, map[string]a
 		chunk := src[byteStart:byteEnd]
 		idx := c
 		wg.Go(func() {
-			nodes, chunkTitle, chunkMeta, err := parseMDChunk(chunk, sourcePath)
+			nodes, chunkTitle, chunkMeta, err := parseMDChunk(chunk, sourcePath, names)
 			results[idx] = chunkResult{nodes: nodes, err: err, meta: chunkMeta}
 			// Frontmatter can only live in chunk 0: it is the file preamble.
 			if idx == 0 {
@@ -346,7 +346,8 @@ func parseMD(src []byte, sourcePath string) ([]*model.Node, string, map[string]a
 // most recently opened node's Body. Nodes are NOT assembled into a tree here —
 // callers must assemble the concatenated streams so nesting across chunk
 // boundaries is preserved.
-func parseMDChunk(src []byte, sourcePath string) ([]*model.Node, string, map[string]any, error) {
+func parseMDChunk(src []byte, sourcePath string, attrNames ...map[string]struct{}) ([]*model.Node, string, map[string]any, error) {
+	names := requirementNames(attrNames)
 	pc := parser.NewContext()
 	doc := mdParser.Parse(src, parser.WithContext(pc))
 
@@ -441,17 +442,6 @@ func parseMDChunk(src []byte, sourcePath string) ([]*model.Node, string, map[str
 					return nil, "", frontmatter, fmt.Errorf("%s: req %s: invalid attr YAML: %w", sourcePath, cur.ID, err)
 				}
 				cur.Attrs = attrs
-				// Extract reqmd-suppress before it reaches schema validation
-				if suppressRaw, ok := attrs["reqmd-suppress"]; ok {
-					if suppressList, ok := suppressRaw.([]any); ok {
-						for _, item := range suppressList {
-							if s, ok := item.(string); ok {
-								cur.Suppressions = append(cur.Suppressions, s)
-							}
-						}
-					}
-					delete(attrs, "reqmd-suppress")
-				}
 				waitingForAttr = false
 			} else {
 				ensureOpenNode()
@@ -507,7 +497,177 @@ func parseMDChunk(src []byte, sourcePath string) ([]*model.Node, string, map[str
 		cur.Body = bodyBuf.String()
 	}
 
-	return nodes, title, frontmatter, nil
+	meta, err := applyFrontmatterScalars(nodes, frontmatter, names, sourcePath)
+	if err != nil {
+		return nil, "", frontmatter, err
+	}
+	for _, n := range nodes {
+		if n.Kind == model.KindRequirement {
+			absorbSuppressions(n)
+		}
+	}
+	return nodes, title, meta, nil
+}
+
+// parseWhole parses src as one file and assembles its content tree.
+func parseWhole(src []byte, sourcePath string, names map[string]struct{}) ([]*model.Node, string, map[string]any, error) {
+	nodes, title, fm, err := parseMDChunk(src, sourcePath, names)
+	if err != nil {
+		return nil, "", fm, err
+	}
+	return assembleTree(nodes), title, fm, nil
+}
+
+// RequirementAttrNames is the set of keys that belong to a requirement:
+// the built-in attributes, reqmd-suppress, and every property the document
+// schema declares. trace is in the set so a front-matter trace is recognized
+// and rejected; it is stored only in the reqmd fence.
+func RequirementAttrNames(schemaRaw any) map[string]struct{} {
+	names := defaultRequirementAttrNames()
+	for _, n := range schema.ExtractProperties(schemaRaw) {
+		names[n] = struct{}{}
+	}
+	return names
+}
+
+func requirementNames(attrNames []map[string]struct{}) map[string]struct{} {
+	if len(attrNames) > 0 && attrNames[0] != nil {
+		return attrNames[0]
+	}
+	return defaultRequirementAttrNames()
+}
+
+func defaultRequirementAttrNames() map[string]struct{} {
+	names := make(map[string]struct{}, len(schema.BuiltinNames())+1)
+	for _, n := range schema.BuiltinNames() {
+		names[n] = struct{}{}
+	}
+	names["reqmd-suppress"] = struct{}{}
+	return names
+}
+
+// leadingFrontmatter parses a leading YAML front matter block. ok is false
+// when the file has none. A malformed block returns a nil map and ok so the
+// caller leaves classification to the metadata extension.
+func leadingFrontmatter(src []byte) (map[string]any, bool) {
+	end, closed := frontmatterEnd(src)
+	if !closed || end == 0 {
+		return nil, false
+	}
+	first, _ := nextLine(src, 0)
+	start := len(first) + 1
+	closeAt := start
+	for pos := start; pos < len(src); {
+		line, _ := nextLine(src, pos)
+		if isDashLine(line) {
+			closeAt = pos
+			break
+		}
+		pos += len(line) + 1
+	}
+	raw := bytes.TrimSpace(src[start:closeAt])
+	if len(raw) == 0 {
+		return map[string]any{}, true
+	}
+	var fm map[string]any
+	if err := yaml.Unmarshal(raw, &fm); err != nil {
+		return nil, true
+	}
+	return fm, true
+}
+
+// frontmatterSelectsRequirement reports whether front matter carries
+// requirement attributes, including a misplaced trace key.
+func frontmatterSelectsRequirement(fm map[string]any, names map[string]struct{}) bool {
+	for k := range fm {
+		if k == model.AttrTrace {
+			return true
+		}
+		if _, ok := names[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// applyFrontmatterScalars merges requirement scalars from front matter into
+// the file's single requirement and returns the remaining document metadata.
+// trace stays in the reqmd fence. A key set in both places is an error.
+// With no fence, the file must contain exactly one level-2-or-deeper heading,
+// and that heading becomes the requirement.
+func applyFrontmatterScalars(nodes []*model.Node, fm map[string]any, names map[string]struct{}, sourcePath string) (map[string]any, error) {
+	if len(fm) == 0 {
+		return fm, nil
+	}
+	scalars := map[string]any{}
+	meta := map[string]any{}
+	for k, v := range fm {
+		if k == model.AttrTrace {
+			return nil, fmt.Errorf("%s: trace belongs in the reqmd fence, not front matter", sourcePath)
+		}
+		if _, ok := names[k]; ok {
+			scalars[k] = v
+			continue
+		}
+		meta[k] = v
+	}
+	if len(scalars) == 0 {
+		return fm, nil
+	}
+	var reqs []*model.Node
+	var headings []*model.Node
+	for _, n := range nodes {
+		if n.Level >= 2 {
+			headings = append(headings, n)
+		}
+		if n.Kind == model.KindRequirement {
+			reqs = append(reqs, n)
+		}
+	}
+	var target *model.Node
+	switch len(reqs) {
+	case 0:
+		if len(headings) != 1 {
+			return nil, fmt.Errorf("%s: front matter requirement attributes need exactly one requirement heading", sourcePath)
+		}
+		target = headings[0]
+		target.Kind = model.KindRequirement
+		target.ID, target.Title = splitHeadingID(target.Title)
+	case 1:
+		target = reqs[0]
+	default:
+		return nil, fmt.Errorf("%s: front matter requirement attributes apply to one requirement, found %d", sourcePath, len(reqs))
+	}
+	if target.Attrs == nil {
+		target.Attrs = map[string]any{}
+	}
+	for k, v := range scalars {
+		if _, exists := target.Attrs[k]; exists {
+			return nil, fmt.Errorf("%s: attribute %q is set in both front matter and the reqmd block", sourcePath, k)
+		}
+		target.Attrs[k] = v
+	}
+	return meta, nil
+}
+
+// absorbSuppressions moves reqmd-suppress off the attribute map so schema
+// validation does not see a tool key.
+func absorbSuppressions(n *model.Node) {
+	if n.Attrs == nil {
+		return
+	}
+	suppressRaw, ok := n.Attrs["reqmd-suppress"]
+	if !ok {
+		return
+	}
+	if suppressList, ok := suppressRaw.([]any); ok {
+		for _, item := range suppressList {
+			if s, ok := item.(string); ok {
+				n.Suppressions = append(n.Suppressions, s)
+			}
+		}
+	}
+	delete(n.Attrs, "reqmd-suppress")
 }
 
 // reqmd:trace SW-PAR-002
@@ -826,12 +986,12 @@ func renderBlock(src []byte, n ast.Node) string {
 }
 
 // ParseSingleFile is used by `reqmd check <file> --schema <schema>`.
-func ParseSingleFile(path string) ([]*model.Node, error) {
+func ParseSingleFile(path string, attrNames ...map[string]struct{}) ([]*model.Node, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
-	nodes, _, _, err := parseMD(src, path)
+	nodes, _, _, err := parseMD(src, path, attrNames...)
 	return nodes, err
 }
 

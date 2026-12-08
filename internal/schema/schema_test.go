@@ -309,6 +309,38 @@ func TestCompile_StatusAdditionsRejectsDuplicates(t *testing.T) {
 	}
 }
 
+// Additional status values apply only to the schema that declares them.
+// A later schema compiled in the same process keeps the built-in enum.
+func TestCompile_StatusAdditionsDoNotLeak(t *testing.T) {
+	extended := map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"x-reqmd": map[string]any{
+			"additional-status-values": []any{"implemented"},
+		},
+	}
+	with, err := Compile(extended, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := with.Validate(map[string]any{"status": "implemented"}); err != nil {
+		t.Fatal(err)
+	}
+	plain, err := Compile(map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+	}, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := plain.Validate(map[string]any{"status": "implemented"}); err == nil {
+		t.Fatal("implemented was accepted by a schema that does not list it")
+	}
+	if err := plain.Validate(map[string]any{"status": "approved"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // T12: user schema with `properties: {status: ...}` triggers the
 // built-in redefinition check.
 func TestCompile_StatusBuiltInIsInjectedAndRedefinitionRejected(t *testing.T) {
