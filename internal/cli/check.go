@@ -367,7 +367,7 @@ func validateSingleFile(filePath, schemaPath string, jsonOutput, relaxedVersions
 		return "", fmt.Errorf("parsing schema: %w", err)
 	}
 
-	reqs, err := parser.ParseSingleFile(filePath)
+	reqs, err := parser.ParseSingleFile(filePath, parser.RequirementAttrNames(schemaAny))
 	if err != nil {
 		return "", fmt.Errorf("parsing %s: %w", filePath, err)
 	}

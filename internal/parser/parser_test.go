@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/dVoo/reqmd/internal/model"
+	"github.com/dVoo/reqmd/internal/schema"
 )
 
 // parseReqTree is a test helper: parses src and returns the assembled
@@ -1164,6 +1166,225 @@ func TestParseMD_ChunkedFrontmatterSeparatorRule(t *testing.T) {
 	for _, req := range model.CollectRequirements(assembleTree(nodes)) {
 		if strings.Contains(req.Body, "impostor") {
 			t.Errorf("metadata leaked into %s body", req.ID)
+		}
+	}
+}
+
+// fenceForm and splitForm are one requirement written both ways: every
+// attribute in the reqmd fence, and the same scalars in front matter with
+// only trace left in the fence.
+const fenceForm = `## REQ-1: Title
+
+` + "```yaml reqmd" + `
+status: approved
+version: 3
+disposition: deferred
+disposition-reason: later
+requires-trace-from:
+  - downstream
+trace:
+  - REQ-2
+` + "```" + `
+
+The statement.
+
+*Rationale:* Because.
+`
+
+const splitForm = `---
+status: approved
+version: 3
+disposition: deferred
+disposition-reason: later
+requires-trace-from:
+  - downstream
+---
+## REQ-1: Title
+
+` + "```yaml reqmd" + `
+trace:
+  - REQ-2
+` + "```" + `
+
+The statement.
+
+*Rationale:* Because.
+`
+
+func parsedReq(t *testing.T, src string, names map[string]struct{}) (req *model.Node, meta map[string]any) {
+	t.Helper()
+	var nodes []*model.Node
+	var err error
+	if names == nil {
+		nodes, _, meta, err = parseMD([]byte(src), "req.md")
+	} else {
+		nodes, _, meta, err = parseMD([]byte(src), "req.md", names)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs := reqsOf(nodes)
+	if len(reqs) != 1 {
+		t.Fatalf("requirements = %d, want 1", len(reqs))
+	}
+	return reqs[0], meta
+}
+
+func requireSameRequirement(t *testing.T, a, b *model.Node) {
+	t.Helper()
+	if a.ID != b.ID || a.Title != b.Title || a.Kind != b.Kind || a.Body != b.Body || a.Rationale != b.Rationale {
+		t.Fatalf("identity differs\n fence id=%q title=%q body=%q rationale=%q\n split id=%q title=%q body=%q rationale=%q",
+			a.ID, a.Title, a.Body, a.Rationale, b.ID, b.Title, b.Body, b.Rationale)
+	}
+	if !reflect.DeepEqual(a.Attrs, b.Attrs) {
+		t.Fatalf("attrs differ\n fence %#v\n split %#v", a.Attrs, b.Attrs)
+	}
+	if !reflect.DeepEqual(a.Suppressions, b.Suppressions) {
+		t.Fatalf("suppressions differ\n fence %#v\n split %#v", a.Suppressions, b.Suppressions)
+	}
+}
+
+// TestParseMD_FrontmatterScalarsMatchFence is the idempotency rule: moving
+// non-trace attributes from the fence into front matter does not change the
+// requirement the parser returns.
+func TestParseMD_FrontmatterScalarsMatchFence(t *testing.T) {
+	fence, fenceMeta := parsedReq(t, fenceForm, nil)
+	split, splitMeta := parsedReq(t, splitForm, nil)
+	requireSameRequirement(t, fence, split)
+	if _, ok := fenceMeta["status"]; ok {
+		t.Errorf("status leaked into document metadata from the fence form")
+	}
+	if _, ok := splitMeta["status"]; ok {
+		t.Errorf("status leaked into document metadata from the split form")
+	}
+}
+
+// TestParseMD_FrontmatterScalarsWithoutFence matches a trace-less requirement
+// whose only attributes are in front matter with the same attributes in a fence.
+func TestParseMD_FrontmatterScalarsWithoutFence(t *testing.T) {
+	fence := "## REQ-1: Title\n\n```yaml reqmd\nstatus: draft\nversion: 1\n```\n\nThe statement.\n"
+	split := "---\nstatus: draft\nversion: 1\n---\n## REQ-1: Title\n\nThe statement.\n"
+	a, _ := parsedReq(t, fence, nil)
+	b, _ := parsedReq(t, split, nil)
+	requireSameRequirement(t, a, b)
+}
+
+// TestParseMD_FrontmatterKeepsDocumentMetadata leaves keys that are not
+// requirement attributes on the document, in either authoring form.
+func TestParseMD_FrontmatterKeepsDocumentMetadata(t *testing.T) {
+	src := "---\ndescription: abstract\nstatus: approved\n---\n## REQ-1: Title\n\n```yaml reqmd\ntrace:\n  - REQ-2\n```\n\nBody.\n"
+	req, meta := parsedReq(t, src, nil)
+	if got, _ := meta["description"].(string); got != "abstract" {
+		t.Errorf("description = %q", got)
+	}
+	if _, ok := meta["status"]; ok {
+		t.Errorf("status is a requirement attribute and must not be document metadata")
+	}
+	if req.Attrs["status"] != "approved" {
+		t.Errorf("status = %#v", req.Attrs["status"])
+	}
+}
+
+// TestParseMD_FrontmatterCustomPropertyMatchesFence covers a schema property
+// that is not a built-in. It participates only when the schema names it.
+func TestParseMD_FrontmatterCustomPropertyMatchesFence(t *testing.T) {
+	names := RequirementAttrNames(map[string]any{
+		"properties": map[string]any{"priority": map[string]any{"type": "string"}},
+	})
+	fence := "## REQ-1: Title\n\n```yaml reqmd\nstatus: approved\npriority: high\ntrace:\n  - REQ-2\n```\n\nBody.\n"
+	split := "---\nstatus: approved\npriority: high\n---\n## REQ-1: Title\n\n```yaml reqmd\ntrace:\n  - REQ-2\n```\n\nBody.\n"
+	a, _ := parsedReq(t, fence, names)
+	b, _ := parsedReq(t, split, names)
+	requireSameRequirement(t, a, b)
+	if a.Attrs["priority"] != "high" || b.Attrs["priority"] != "high" {
+		t.Fatalf("priority fence %#v split %#v", a.Attrs["priority"], b.Attrs["priority"])
+	}
+}
+
+func TestParseMD_FrontmatterTraceIsError(t *testing.T) {
+	src := "---\ntrace:\n  - REQ-2\n---\n## REQ-1: Title\n\nBody.\n"
+	if _, _, _, err := parseMD([]byte(src), "req.md"); err == nil || !strings.Contains(err.Error(), "trace belongs in the reqmd fence") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestParseMD_FrontmatterDuplicateAttributeIsError(t *testing.T) {
+	src := "---\nstatus: draft\n---\n## REQ-1: Title\n\n```yaml reqmd\nstatus: approved\n```\n\nBody.\n"
+	if _, _, _, err := parseMD([]byte(src), "req.md"); err == nil || !strings.Contains(err.Error(), "both front matter and the reqmd block") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestParseMD_FrontmatterTwoRequirementsIsError(t *testing.T) {
+	src := "---\nstatus: approved\n---\n## REQ-1: One\n\n```reqmd\ntrace:\n  - REQ-2\n```\n\n## REQ-2: Two\n\n```reqmd\nstatus: draft\n```\n"
+	if _, _, _, err := parseMD([]byte(src), "req.md"); err == nil || !strings.Contains(err.Error(), "found 2") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestParseMD_FrontmatterAmbiguousHeadingIsError(t *testing.T) {
+	src := "---\nstatus: approved\n---\n## REQ-1: One\n\n## Notes\n\nBody.\n"
+	if _, _, _, err := parseMD([]byte(src), "req.md"); err == nil || !strings.Contains(err.Error(), "exactly one requirement heading") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestParseMD_FrontmatterSuppressionsMatchFence(t *testing.T) {
+	fence := "## REQ-1: Title\n\n```yaml reqmd\nstatus: approved\nreqmd-suppress:\n  - version-pin\n```\n\nBody.\n"
+	split := "---\nstatus: approved\nreqmd-suppress:\n  - version-pin\n---\n## REQ-1: Title\n\nBody.\n"
+	a, _ := parsedReq(t, fence, nil)
+	b, _ := parsedReq(t, split, nil)
+	requireSameRequirement(t, a, b)
+	if _, ok := a.Attrs["reqmd-suppress"]; ok {
+		t.Errorf("reqmd-suppress remained in attrs")
+	}
+}
+
+// TestFrontmatterAndFenceValidateIdentically runs both authoring forms through
+// schema validation, including the opt-in implemented status.
+func TestFrontmatterAndFenceValidateIdentically(t *testing.T) {
+	raw := map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+		"x-reqmd": map[string]any{
+			"additional-status-values": []any{"implemented"},
+		},
+	}
+	compiled, err := schema.Compile(raw, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := RequirementAttrNames(raw)
+	forms := []string{
+		"## REQ-1: Title\n\n```yaml reqmd\nstatus: implemented\ntrace:\n  - REQ-2\n```\n\nBody.\n",
+		"---\nstatus: implemented\n---\n## REQ-1: Title\n\n```yaml reqmd\ntrace:\n  - REQ-2\n```\n\nBody.\n",
+	}
+	var first map[string]any
+	for i, src := range forms {
+		req, _ := parsedReq(t, src, names)
+		if err := compiled.Validate(req.Attrs); err != nil {
+			t.Errorf("form %d: %v", i, err)
+		}
+		if i == 0 {
+			first = req.Attrs
+			continue
+		}
+		if !reflect.DeepEqual(first, req.Attrs) {
+			t.Fatalf("attrs differ\n fence %#v\n split %#v", first, req.Attrs)
+		}
+	}
+
+	plain, err := schema.Compile(map[string]any{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type":    "object",
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, src := range forms {
+		req, _ := parsedReq(t, src, nil)
+		if err := plain.Validate(req.Attrs); err == nil {
+			t.Errorf("form %d: implemented was accepted without additional-status-values", i)
 		}
 	}
 }

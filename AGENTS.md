@@ -70,9 +70,18 @@ be level 2 or higher (a level-1 heading with a `reqmd` block is a parse
 error):
 
 - `KindRequirement` — heading (h2+) followed by a `reqmd` block (the zero
-  value). The fence info string is `yaml reqmd`, which adds YAML highlighting;
-  the bare `reqmd` is accepted too and everything else is body content. Only
-  these participate in validation, trace checks, coverage, filtering.
+  value), or the single h2+ heading of a file whose front matter carries
+  requirement scalars and has no fence. The fence info string is `yaml reqmd`,
+  which adds YAML highlighting; the bare `reqmd` is accepted too and everything
+  else is body content. Scalar attributes (`status`, `version`, `disposition`,
+  `disposition-reason`, `requires-trace-from`, `reqmd-suppress`, and schema
+  properties) may live in flat front matter or in the fence, not both. `trace`
+  stays in the fence. A key in both places, `trace` in front matter, two
+  requirement fences plus front-matter scalars, or more than one heading and
+  no fence are parse errors. The two authoring forms parse and validate as the
+  same requirement. Only requirements participate in validation, trace checks,
+  coverage, filtering. Other front-matter keys stay document metadata
+  (first-file-wins).
 - `KindSection` — every other node: a heading without a `reqmd` block, or
   the headingless prose that precedes the first heading (Level 0). Whether
   it behaves like a folder (children) or a leaf prose block is derived from
